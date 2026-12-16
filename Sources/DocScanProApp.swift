@@ -5,6 +5,7 @@ import CoreImage
 import CoreText
 import PhotosUI
 import UniformTypeIdentifiers
+import PDFKit
 
 // MARK: - Models
 enum ScanFilter: String, CaseIterable, Identifiable {
@@ -96,18 +97,12 @@ final class ImageFilterEngine {
         let output: CIImage
 
         switch filter {
-        case .original:
-            output = ciInput
-        case .omniFix:
-            output = omniFix(ciInput, extent)
-        case .noShadow:
-            output = noShadow(ciInput, extent)
-        case .removeHandwriting:
-            output = removeHandwriting(ciInput, extent)
-        case .enhanceBW:
-            output = enhanceBW(ciInput, extent)
-        case .magicColor:
-            output = magicColor(ciInput, extent)
+        case .original: output = ciInput
+        case .omniFix: output = omniFix(ciInput, extent)
+        case .noShadow: output = noShadow(ciInput, extent)
+        case .removeHandwriting: output = removeHandwriting(ciInput, extent)
+        case .enhanceBW: output = enhanceBW(ciInput, extent)
+        case .magicColor: output = magicColor(ciInput, extent)
         }
 
         guard let cg = ciContext.createCGImage(output, from: output.extent) else {
@@ -171,14 +166,12 @@ final class ImageFilterEngine {
     }
 
     private func removeHandwriting(_ image: CIImage, _ extent: CGRect) -> CIImage {
-        // Lấy kênh Blue: mực đỏ/đen đậm lên, mực xanh bị triệt tiêu
         var img = image.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: 0, y: 0, z: 1, w: 0),
             "inputGVector": CIVector(x: 0, y: 0, z: 1, w: 0),
             "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
         ])
-        // Erode nét mảnh (chữ ký tay)
         img = img.clampedToExtent()
             .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 2.2])
             .cropped(to: extent)
@@ -256,6 +249,57 @@ extension UIImage {
         let out = UIGraphicsGetImageFromCurrentImageContext() ?? self
         UIGraphicsEndImageContext()
         return out
+    }
+}
+
+// MARK: - PDF Import & Range Parser
+final class PDFImportService {
+    static let shared = PDFImportService()
+
+    func importPDF(url: URL) -> [ScanPage] {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        guard let doc = PDFDocument(url: url) else { return [] }
+        var pages: [ScanPage] = []
+
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i) else { continue }
+            let bounds = page.bounds(for: .mediaBox)
+            let targetW: CGFloat = 2000
+            let scale = targetW / max(bounds.width, 1)
+            let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+            let thumb = page.thumbnail(of: size, for: .mediaBox)
+            pages.append(ScanPage(originalImage: thumb, processedImage: thumb, selectedFilter: .original))
+        }
+        return pages
+    }
+
+    func parseRange(_ input: String, total: Int) -> [Int] {
+        guard total > 0 else { return [] }
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Array(0..<total)
+        }
+        var result = Set<Int>()
+        let parts = trimmed.split(separator: ",")
+        for part in parts {
+            let p = part.trimmingCharacters(in: .whitespaces)
+            if p.contains("-") {
+                let segs = p.split(separator: "-")
+                if segs.count == 2,
+                   let a = Int(segs[0].trimmingCharacters(in: .whitespaces)),
+                   let b = Int(segs[1].trimmingCharacters(in: .whitespaces)) {
+                    let low = min(a, b), high = max(a, b)
+                    for n in low...high where n >= 1 && n <= total {
+                        result.insert(n - 1)
+                    }
+                }
+            } else if let n = Int(p), n >= 1, n <= total {
+                result.insert(n - 1)
+            }
+        }
+        return result.sorted()
     }
 }
 
@@ -714,6 +758,130 @@ struct SignatureView: View {
     }
 }
 
+struct PageManagerView: View {
+    @ObservedObject var document: ScanDocument
+    let onSelectIndex: (Int) -> Void
+    let onShareFiles: ([URL]) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rangeText = ""
+    @State private var statusMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Tách / Ngắt trang PDF") {
+                    TextField("Nhập khoảng trang, ví dụ: 1-3, 5, 8", text: $rangeText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button {
+                        extractRangeToSinglePDF()
+                    } label: {
+                        Label("Xuất các trang đã chọn thành 1 PDF", systemImage: "doc.on.doc")
+                    }
+                    .disabled(document.pages.isEmpty)
+
+                    Button {
+                        splitAllPagesIntoFiles()
+                    } label: {
+                        Label("Tách mỗi trang thành 1 file PDF riêng", systemImage: "square.split.2x1")
+                    }
+                    .disabled(document.pages.isEmpty)
+
+                    if let msg = statusMessage {
+                        Text(msg).font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+
+                Section("Danh sách trang (kéo để gộp / sắp xếp)") {
+                    ForEach(Array(document.pages.enumerated()), id: \.element.id) { index, page in
+                        HStack(spacing: 12) {
+                            Image(uiImage: page.processedImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 52, height: 68)
+                                .clipped()
+                                .cornerRadius(6)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Trang \(index + 1)")
+                                    .font(.headline)
+                                Text(page.selectedFilter.title)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                onSelectIndex(index)
+                                dismiss()
+                            } label: {
+                                Image(systemName: "eye")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .onDelete { offsets in
+                        document.pages.remove(atOffsets: offsets)
+                    }
+                    .onMove { source, destination in
+                        document.pages.move(fromOffsets: source, toOffset: destination)
+                    }
+                }
+            }
+            .navigationTitle("Gộp / Tách trang")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Xong") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    EditButton()
+                }
+            }
+        }
+    }
+
+    private func extractRangeToSinglePDF() {
+        let indices = PDFImportService.shared.parseRange(rangeText, total: document.pages.count)
+        guard !indices.isEmpty else {
+            statusMessage = "Không tìm thấy trang hợp lệ."
+            return
+        }
+        let selected = indices.map { document.pages[$0] }
+        do {
+            let url = try PDFExportService.shared.generatePDF(
+                pages: selected,
+                title: "\(document.title)_trang_chon"
+            )
+            statusMessage = "Đã xuất \(selected.count) trang."
+            onShareFiles([url])
+        } catch {
+            statusMessage = "Lỗi xuất PDF: \(error.localizedDescription)"
+        }
+    }
+
+    private func splitAllPagesIntoFiles() {
+        guard !document.pages.isEmpty else { return }
+        var urls: [URL] = []
+        for (idx, page) in document.pages.enumerated() {
+            do {
+                let url = try PDFExportService.shared.generatePDF(
+                    pages: [page],
+                    title: "\(document.title)_trang_\(idx + 1)"
+                )
+                urls.append(url)
+            } catch {}
+        }
+        statusMessage = "Đã tách thành \(urls.count) file PDF."
+        if !urls.isEmpty {
+            onShareFiles(urls)
+        }
+    }
+}
+
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -731,8 +899,11 @@ struct ScannerEditView: View {
     @State private var showOCR = false
     @State private var showSignature = false
     @State private var showPicker = false
+    @State private var showPDFPicker = false
+    @State private var showImportMenu = false
+    @State private var showPageManager = false
     @State private var photoItem: PhotosPickerItem?
-    @State private var exportedPDF: URL?
+    @State private var shareItems: [Any] = []
     @State private var showShare = false
 
     private var currentPage: ScanPage? {
@@ -777,13 +948,14 @@ struct ScannerEditView: View {
                         VStack(spacing: 12) {
                             Image(systemName: "doc.viewfinder")
                                 .font(.system(size: 48)).foregroundColor(.gray)
-                            Text("Nhấn 'Nhập' để chọn ảnh tài liệu").foregroundColor(.gray)
+                            Text("Nhấn 'Nhập' để chọn ảnh hoặc file PDF")
+                                .foregroundColor(.gray)
                         }
                     }
 
                     if processing {
                         Color.black.opacity(0.35)
-                        ProgressView("Đang xử lý ảnh...")
+                        ProgressView("Đang xử lý...")
                             .padding().background(.ultraThinMaterial).cornerRadius(12)
                     }
                 }
@@ -795,10 +967,28 @@ struct ScannerEditView: View {
             .background(Color(white: 0.94).ignoresSafeArea())
             .navigationBarHidden(true)
             .preferredColorScheme(.light)
+            .confirmationDialog("Nhập tài liệu", isPresented: $showImportMenu, titleVisibility: .visible) {
+                Button("Chọn ảnh từ Thư viện") { showPicker = true }
+                Button("Nhập file PDF (Tệp)") { showPDFPicker = true }
+                Button("Gộp / Tách / Sắp xếp trang") { showPageManager = true }
+                Button("Hủy", role: .cancel) {}
+            }
             .photosPicker(isPresented: $showPicker, selection: $photoItem, matching: .images)
             .onChange(of: photoItem) { _, item in
                 guard let item = item else { return }
                 Task { await importPhoto(item) }
+            }
+            .fileImporter(
+                isPresented: $showPDFPicker,
+                allowedContentTypes: [.pdf],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    importPDFs(urls)
+                case .failure:
+                    break
+                }
             }
             .sheet(isPresented: $showCrop) {
                 if let page = currentPage {
@@ -823,8 +1013,16 @@ struct ScannerEditView: View {
             .sheet(isPresented: $showSignature) {
                 SignatureView { sig in updatePage { $0.signatureImage = sig } }
             }
+            .sheet(isPresented: $showPageManager) {
+                PageManagerView(document: document, onSelectIndex: { idx in
+                    currentIndex = idx
+                }, onShareFiles: { urls in
+                    shareItems = urls
+                    showShare = true
+                })
+            }
             .sheet(isPresented: $showShare) {
-                if let url = exportedPDF { ShareSheet(items: [url]) }
+                ShareSheet(items: shareItems)
             }
         }
     }
@@ -838,7 +1036,9 @@ struct ScannerEditView: View {
                 .font(.system(size: 18, weight: .medium))
                 .foregroundColor(.black)
                 .multilineTextAlignment(.center)
-            Image(systemName: "pencil").foregroundColor(.black.opacity(0.8))
+            Button { showPageManager = true } label: {
+                Image(systemName: "doc.on.doc").foregroundColor(.black.opacity(0.8))
+            }
             Spacer()
         }
         .padding(.horizontal, 14)
@@ -856,8 +1056,10 @@ struct ScannerEditView: View {
                         .foregroundColor(currentIndex > 0 ? .black : .gray.opacity(0.35))
                 }.disabled(currentIndex == 0)
 
-                Text("\(document.pages.isEmpty ? 0 : currentIndex + 1)/\(document.pages.count)")
-                    .font(.system(size: 16, weight: .medium)).foregroundColor(.black)
+                Button { showPageManager = true } label: {
+                    Text("\(document.pages.isEmpty ? 0 : currentIndex + 1)/\(document.pages.count)")
+                        .font(.system(size: 16, weight: .medium)).foregroundColor(.black)
+                }
 
                 Button { if currentIndex < document.pages.count - 1 { currentIndex += 1 } } label: {
                     Image(systemName: "arrowtriangle.right.fill")
@@ -903,7 +1105,7 @@ struct ScannerEditView: View {
 
     private var bottomToolbar: some View {
         HStack(spacing: 0) {
-            toolButton("photo.on.rectangle", "Nhập", nil) { showPicker = true }
+            toolButton("photo.on.rectangle", "Nhập", nil) { showImportMenu = true }
             toolButton("rotate.left", "Trái", nil) { rotateCurrent() }
             toolButton("crop.rotate", "Cắt", nil) { showCrop = true }
             let ocrCount = document.pages.filter { $0.ocrText != nil }.count
@@ -961,6 +1163,23 @@ struct ScannerEditView: View {
         currentIndex = document.pages.count - 1
     }
 
+    private func importPDFs(_ urls: [URL]) {
+        processing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var newPages: [ScanPage] = []
+            for url in urls {
+                newPages.append(contentsOf: PDFImportService.shared.importPDF(url: url))
+            }
+            DispatchQueue.main.async {
+                document.pages.append(contentsOf: newPages)
+                if !newPages.isEmpty {
+                    currentIndex = document.pages.count - 1
+                }
+                processing = false
+            }
+        }
+    }
+
     private func selectFilter(_ filter: ScanFilter) {
         guard let page = currentPage else { return }
         processing = true
@@ -1000,7 +1219,7 @@ struct ScannerEditView: View {
     private func exportPDF() {
         do {
             let url = try PDFExportService.shared.generatePDF(pages: document.pages, title: document.title)
-            exportedPDF = url
+            shareItems = [url]
             showShare = true
         } catch {
             print("PDF error: \(error)")
