@@ -1,0 +1,1018 @@
+import SwiftUI
+import UIKit
+import Vision
+import CoreImage
+import CoreText
+import PhotosUI
+import UniformTypeIdentifiers
+
+// MARK: - Models
+enum ScanFilter: String, CaseIterable, Identifiable {
+    case original, omniFix, noShadow, removeHandwriting, enhanceBW, magicColor
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "Bản gốc"
+        case .omniFix: return "OmniFix"
+        case .noShadow: return "Không Bóng"
+        case .removeHandwriting: return "Ko Viết Tay"
+        case .enhanceBW: return "Làm Trắng"
+        case .magicColor: return "Sắc Nét"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .original: return "Document Scanner&PDF"
+        case .omniFix: return "Top+ Filter\nExtreme clarity"
+        case .noShadow: return "Khử bóng cong mép"
+        case .removeHandwriting: return "Xóa mực viết tay"
+        case .enhanceBW: return "Đen trắng sắc nét"
+        case .magicColor: return "Màu văn bản rõ"
+        }
+    }
+
+    var badge: String? {
+        switch self {
+        case .omniFix: return "OmniFix"
+        case .original: return "Chole"
+        default: return nil
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .omniFix: return Color(red: 0.95, green: 0.35, blue: 0.15)
+        case .noShadow: return Color(red: 0.1, green: 0.68, blue: 0.45)
+        default: return .blue
+        }
+    }
+}
+
+struct ScanPage: Identifiable {
+    let id = UUID()
+    var originalImage: UIImage
+    var processedImage: UIImage
+    var selectedFilter: ScanFilter = .omniFix
+    var ocrText: String? = nil
+    var signatureImage: UIImage? = nil
+}
+
+final class ScanDocument: ObservableObject {
+    let id = UUID()
+    @Published var title: String
+    @Published var pages: [ScanPage]
+    let createdAt = Date()
+
+    init() {
+        let f = DateFormatter()
+        f.dateFormat = "dd-MM-yy HH.mm"
+        self.title = "CamScanner \(f.string(from: Date()))"
+        self.pages = []
+    }
+}
+
+// MARK: - Image Filter Engine
+final class ImageFilterEngine {
+    static let shared = ImageFilterEngine()
+    private let ciContext = CIContext()
+
+    private lazy var divideKernel: CIColorKernel? = {
+        let src = """
+        kernel vec4 divideKernel(__sample img, __sample bg) {
+            vec3 bgSafe = max(bg.rgb, vec3(0.12));
+            vec3 outColor = clamp(img.rgb / bgSafe, 0.0, 1.5);
+            return vec4(outColor, 1.0);
+        }
+        """
+        return CIColorKernel(source: src)
+    }()
+
+    func apply(filter: ScanFilter, to input: UIImage) -> UIImage {
+        let normalized = input.fixedOrientation()
+        guard let ciInput = CIImage(image: normalized) else { return normalized }
+        let extent = ciInput.extent
+        let output: CIImage
+
+        switch filter {
+        case .original:
+            output = ciInput
+        case .omniFix:
+            output = omniFix(ciInput, extent)
+        case .noShadow:
+            output = noShadow(ciInput, extent)
+        case .removeHandwriting:
+            output = removeHandwriting(ciInput, extent)
+        case .enhanceBW:
+            output = enhanceBW(ciInput, extent)
+        case .magicColor:
+            output = magicColor(ciInput, extent)
+        }
+
+        guard let cg = ciContext.createCGImage(output, from: output.extent) else {
+            return normalized
+        }
+        return UIImage(cgImage: cg, scale: normalized.scale, orientation: .up)
+    }
+
+    private func omniFix(_ image: CIImage, _ extent: CGRect) -> CIImage {
+        var img = image
+        img = img.applyingFilter("CIHighlightShadowAdjust", parameters: [
+            "inputShadowAmount": 0.65,
+            "inputHighlightAmount": 0.85
+        ])
+        img = img.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1.05,
+            kCIInputContrastKey: 1.38,
+            kCIInputBrightnessKey: 0.06
+        ])
+        img = img.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+            kCIInputRadiusKey: 2.2,
+            kCIInputIntensityKey: 1.35
+        ]).cropped(to: extent)
+        img = img.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0.0, y: 0.0),
+            "inputPoint1": CIVector(x: 0.25, y: 0.16),
+            "inputPoint2": CIVector(x: 0.50, y: 0.54),
+            "inputPoint3": CIVector(x: 0.75, y: 0.88),
+            "inputPoint4": CIVector(x: 1.0, y: 1.0)
+        ])
+        return img.cropped(to: extent)
+    }
+
+    private func noShadow(_ image: CIImage, _ extent: CGRect) -> CIImage {
+        let targetW: CGFloat = 80
+        let scale = targetW / extent.width
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let blurred = small.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
+            .cropped(to: small.extent)
+        let bg = blurred
+            .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            .cropped(to: extent)
+
+        var img = divideKernel?.apply(extent: extent, arguments: [image, bg]) ?? image
+        img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.25])
+        img = img.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1.0,
+            kCIInputContrastKey: 1.35,
+            kCIInputBrightnessKey: 0.05
+        ])
+        img = img.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+            kCIInputRadiusKey: 2.0,
+            kCIInputIntensityKey: 1.1
+        ]).cropped(to: extent)
+
+        let inset = min(extent.width, extent.height) * 0.018
+        let inner = extent.insetBy(dx: inset, dy: inset)
+        let cropped = img.cropped(to: inner)
+        return cropped.transformed(by: CGAffineTransform(translationX: -inner.minX, y: -inner.minY))
+    }
+
+    private func removeHandwriting(_ image: CIImage, _ extent: CGRect) -> CIImage {
+        // Lấy kênh Blue: mực đỏ/đen đậm lên, mực xanh bị triệt tiêu
+        var img = image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+            "inputGVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ])
+        // Erode nét mảnh (chữ ký tay)
+        img = img.clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 2.2])
+            .cropped(to: extent)
+        img = img.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 0.0,
+            kCIInputContrastKey: 2.1,
+            kCIInputBrightnessKey: 0.12
+        ])
+        img = img.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0.0, y: 0.0),
+            "inputPoint1": CIVector(x: 0.30, y: 0.08),
+            "inputPoint2": CIVector(x: 0.55, y: 0.80),
+            "inputPoint3": CIVector(x: 0.75, y: 1.0),
+            "inputPoint4": CIVector(x: 1.0, y: 1.0)
+        ])
+        return img.cropped(to: extent)
+    }
+
+    private func enhanceBW(_ image: CIImage, _ extent: CGRect) -> CIImage {
+        var img = image.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 0.0,
+            kCIInputContrastKey: 1.9,
+            kCIInputBrightnessKey: 0.12
+        ])
+        img = img.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+            kCIInputRadiusKey: 2.0,
+            kCIInputIntensityKey: 1.2
+        ]).cropped(to: extent)
+        if let threshold = CIFilter(name: "CIColorThreshold") {
+            threshold.setValue(img, forKey: kCIInputImageKey)
+            threshold.setValue(0.52, forKey: "inputThreshold")
+            if let out = threshold.outputImage { img = out }
+        }
+        return img.cropped(to: extent)
+    }
+
+    private func magicColor(_ image: CIImage, _ extent: CGRect) -> CIImage {
+        var img = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
+            "inputShadowAmount": 0.5,
+            "inputHighlightAmount": 0.9
+        ])
+        img = img.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1.25,
+            kCIInputContrastKey: 1.28,
+            kCIInputBrightnessKey: 0.04
+        ])
+        img = img.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+            kCIInputRadiusKey: 2.5,
+            kCIInputIntensityKey: 1.0
+        ]).cropped(to: extent)
+        return img
+    }
+}
+
+extension UIImage {
+    func fixedOrientation() -> UIImage {
+        if imageOrientation == .up { return self }
+        UIGraphicsBeginImageContextWithOptions(size, false, scale)
+        draw(in: CGRect(origin: .zero, size: size))
+        let result = UIGraphicsGetImageFromCurrentImageContext() ?? self
+        UIGraphicsEndImageContext()
+        return result
+    }
+
+    func rotated(quarterTurns: Int) -> UIImage {
+        let turns = ((quarterTurns % 4) + 4) % 4
+        if turns == 0 { return self }
+        let radians = CGFloat(turns) * .pi / 2
+        let newSize = turns % 2 == 1 ? CGSize(width: size.height, height: size.width) : size
+        UIGraphicsBeginImageContextWithOptions(newSize, false, scale)
+        guard let ctx = UIGraphicsGetCurrentContext() else { return self }
+        ctx.translateBy(x: newSize.width / 2, y: newSize.height / 2)
+        ctx.rotate(by: radians)
+        draw(in: CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height))
+        let out = UIGraphicsGetImageFromCurrentImageContext() ?? self
+        UIGraphicsEndImageContext()
+        return out
+    }
+}
+
+// MARK: - Document Detector
+final class DocumentDetector {
+    static let shared = DocumentDetector()
+    private let ciContext = CIContext()
+
+    func defaultCorners() -> [CGPoint] {
+        [
+            CGPoint(x: 0.04, y: 0.04),
+            CGPoint(x: 0.96, y: 0.04),
+            CGPoint(x: 0.96, y: 0.96),
+            CGPoint(x: 0.04, y: 0.96)
+        ]
+    }
+
+    func detectCorners(in image: UIImage) async -> [CGPoint] {
+        let normalized = image.fixedOrientation()
+        guard let cg = normalized.cgImage else { return defaultCorners() }
+
+        return await withCheckedContinuation { cont in
+            let request = VNDetectDocumentSegmentationRequest { request, _ in
+                if let obs = request.results?.first as? VNRectangleObservation {
+                    let tl = CGPoint(x: obs.topLeft.x, y: 1 - obs.topLeft.y)
+                    let tr = CGPoint(x: obs.topRight.x, y: 1 - obs.topRight.y)
+                    let br = CGPoint(x: obs.bottomRight.x, y: 1 - obs.bottomRight.y)
+                    let bl = CGPoint(x: obs.bottomLeft.x, y: 1 - obs.bottomLeft.y)
+                    cont.resume(returning: [tl, tr, br, bl])
+                } else {
+                    cont.resume(returning: self.defaultCorners())
+                }
+            }
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? handler.perform([request])
+            }
+        }
+    }
+
+    func perspectiveCrop(image: UIImage, corners: [CGPoint]) -> UIImage {
+        let normalized = image.fixedOrientation()
+        guard let ci = CIImage(image: normalized), corners.count == 4 else {
+            return normalized
+        }
+        let w = ci.extent.width
+        let h = ci.extent.height
+        func vec(_ p: CGPoint) -> CIVector {
+            CIVector(x: p.x * w, y: h - p.y * h)
+        }
+        let f = CIFilter(name: "CIPerspectiveCorrection")!
+        f.setValue(ci, forKey: kCIInputImageKey)
+        f.setValue(vec(corners[0]), forKey: "inputTopLeft")
+        f.setValue(vec(corners[1]), forKey: "inputTopRight")
+        f.setValue(vec(corners[2]), forKey: "inputBottomRight")
+        f.setValue(vec(corners[3]), forKey: "inputBottomLeft")
+        guard let out = f.outputImage,
+              let cg = ciContext.createCGImage(out, from: out.extent) else {
+            return normalized
+        }
+        return UIImage(cgImage: cg, scale: normalized.scale, orientation: .up)
+    }
+}
+
+// MARK: - OCR
+final class OCRService {
+    static let shared = OCRService()
+
+    func extractText(from image: UIImage) async throws -> String {
+        let normalized = image.fixedOrientation()
+        guard let cg = normalized.cgImage else { return "" }
+
+        return try await withCheckedThrowingContinuation { cont in
+            let req = VNRecognizeTextRequest { req, err in
+                if let err = err {
+                    cont.resume(throwing: err)
+                    return
+                }
+                let obs = req.results as? [VNRecognizedTextObservation] ?? []
+                let sorted = obs.sorted { a, b in
+                    if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 {
+                        return a.boundingBox.midY > b.boundingBox.midY
+                    }
+                    return a.boundingBox.minX < b.boundingBox.minX
+                }
+                let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
+                cont.resume(returning: lines.joined(separator: "\n"))
+            }
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["vi-VN", "en-US"]
+            req.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try handler.perform([req]) }
+                catch { cont.resume(throwing: error) }
+            }
+        }
+    }
+}
+
+// MARK: - PDF Export
+final class PDFExportService {
+    static let shared = PDFExportService()
+
+    func generatePDF(pages: [ScanPage], title: String) throws -> URL {
+        let a4 = CGRect(x: 0, y: 0, width: 595.2, height: 841.8)
+        let margin: CGFloat = 18
+        let renderer = UIGraphicsPDFRenderer(bounds: a4)
+
+        let data = renderer.pdfData { ctx in
+            for page in pages {
+                ctx.beginPage()
+                UIColor.white.setFill()
+                ctx.fill(a4)
+
+                let drawRect = a4.insetBy(dx: margin, dy: margin)
+                let img = page.processedImage
+                let scale = min(drawRect.width / img.size.width, drawRect.height / img.size.height)
+                let fitSize = CGSize(width: img.size.width * scale, height: img.size.height * scale)
+                let origin = CGPoint(x: drawRect.midX - fitSize.width / 2,
+                                     y: drawRect.midY - fitSize.height / 2)
+                img.draw(in: CGRect(origin: origin, size: fitSize))
+
+                if let sig = page.signatureImage {
+                    let sigW = fitSize.width * 0.28
+                    let sigH = sigW * (sig.size.height / max(sig.size.width, 1))
+                    let sigRect = CGRect(
+                        x: origin.x + fitSize.width * 0.72 - sigW / 2,
+                        y: origin.y + fitSize.height * 0.82 - sigH / 2,
+                        width: sigW,
+                        height: sigH
+                    )
+                    sig.draw(in: sigRect)
+                }
+
+                if let ocr = page.ocrText, !ocr.isEmpty {
+                    let pdfCtx = ctx.cgContext
+                    pdfCtx.saveGState()
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 1),
+                        .foregroundColor: UIColor.clear
+                    ]
+                    let attrStr = NSAttributedString(string: ocr, attributes: attrs)
+                    let framesetter = CTFramesetterCreateWithAttributedString(attrStr)
+                    let path = CGPath(rect: drawRect, transform: nil)
+                    let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+                    CTFrameDraw(frame, pdfCtx)
+                    pdfCtx.restoreGState()
+                }
+            }
+        }
+
+        let safe = title.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).pdf")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+}
+
+// MARK: - Views
+struct FilterThumbnailView: View {
+    let filter: ScanFilter
+    let sourceImage: UIImage
+    let isSelected: Bool
+    let onTap: () -> Void
+    @State private var thumb: UIImage?
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(spacing: 4) {
+                ZStack(alignment: .bottom) {
+                    Group {
+                        if let thumb = thumb {
+                            Image(uiImage: thumb).resizable().scaledToFill()
+                        } else {
+                            Color.gray.opacity(0.25)
+                        }
+                    }
+                    .frame(width: 92, height: 92)
+                    .clipped()
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isSelected ? filter.accentColor : Color.clear, lineWidth: 3)
+                    )
+
+                    if let badge = filter.badge {
+                        Text(badge)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(filter == .omniFix ? .white : .gray)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(filter == .omniFix ? filter.accentColor : Color.white.opacity(0.9))
+                            .cornerRadius(4)
+                            .padding(.bottom, 4)
+                    }
+                }
+                Text(filter.title)
+                    .font(.system(size: 12, weight: isSelected ? .bold : .regular))
+                    .foregroundColor(isSelected ? .black : .gray)
+                    .lineLimit(1)
+            }
+            .frame(width: 100)
+        }
+        .buttonStyle(.plain)
+        .task(id: "\(filter.rawValue)-\(sourceImage.hashValue)") {
+            let result = await Task.detached(priority: .userInitiated) {
+                ImageFilterEngine.shared.apply(filter: filter, to: sourceImage)
+            }.value
+            self.thumb = result
+        }
+    }
+}
+
+struct CompareView: View {
+    let original: UIImage
+    let processed: UIImage
+    @Environment(\.dismiss) private var dismiss
+    @State private var slider: CGFloat = 0.5
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { geo in
+                ZStack {
+                    Image(uiImage: processed).resizable().scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    Image(uiImage: original).resizable().scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .mask(
+                            HStack(spacing: 0) {
+                                Rectangle().frame(width: geo.size.width * slider)
+                                Spacer(minLength: 0)
+                            }
+                        )
+                    Rectangle().fill(Color.white).frame(width: 2)
+                        .offset(x: (slider - 0.5) * geo.size.width)
+                        .overlay(
+                            Circle().fill(Color.white).frame(width: 28, height: 28)
+                                .overlay(Image(systemName: "arrow.left.and.right").foregroundColor(.black))
+                                .offset(x: (slider - 0.5) * geo.size.width)
+                        )
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture().onChanged { v in
+                    slider = min(max(v.location.x / geo.size.width, 0), 1)
+                })
+            }
+            .navigationTitle("So sánh Gốc / Đã lọc")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct CropView: View {
+    let image: UIImage
+    let onApply: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var corners: [CGPoint] = []
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                GeometryReader { geo in
+                    let fit = aspectFitRect(imageSize: image.size, in: geo.size)
+                    ZStack {
+                        Image(uiImage: image).resizable()
+                            .frame(width: fit.width, height: fit.height)
+                            .position(x: fit.midX, y: fit.midY)
+
+                        if corners.count == 4 {
+                            Path { path in
+                                let pts = corners.map { p in
+                                    CGPoint(x: fit.minX + p.x * fit.width,
+                                            y: fit.minY + p.y * fit.height)
+                                }
+                                path.move(to: pts[0])
+                                for p in pts.dropFirst() { path.addLine(to: p) }
+                                path.closeSubpath()
+                            }
+                            .stroke(Color.green, lineWidth: 2)
+
+                            ForEach(0..<4, id: \.self) { idx in
+                                let pt = CGPoint(x: fit.minX + corners[idx].x * fit.width,
+                                                 y: fit.minY + corners[idx].y * fit.height)
+                                Circle().fill(Color.green).frame(width: 24, height: 24)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                                    .position(pt)
+                                    .gesture(
+                                        DragGesture().onChanged { v in
+                                            let nx = (v.location.x - fit.minX) / fit.width
+                                            let ny = (v.location.y - fit.minY) / fit.height
+                                            corners[idx] = CGPoint(x: min(max(nx, 0), 1),
+                                                                   y: min(max(ny, 0), 1))
+                                        }
+                                    )
+                            }
+                        }
+                    }
+                }
+                .padding()
+
+                HStack(spacing: 20) {
+                    Button {
+                        Task { corners = await DocumentDetector.shared.detectCorners(in: image) }
+                    } label: {
+                        Label("Tự động cắt", systemImage: "wand.and.stars")
+                            .padding().background(Color.blue.opacity(0.2)).cornerRadius(10)
+                    }
+
+                    Button {
+                        let pts = corners.isEmpty ? DocumentDetector.shared.defaultCorners() : corners
+                        onApply(DocumentDetector.shared.perspectiveCrop(image: image, corners: pts))
+                        dismiss()
+                    } label: {
+                        Label("Áp dụng", systemImage: "checkmark")
+                            .padding().background(Color.green).foregroundColor(.white).cornerRadius(10)
+                    }
+                }
+                .padding(.bottom)
+            }
+            .navigationTitle("Cắt & Làm phẳng")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
+            }
+            .task { corners = await DocumentDetector.shared.detectCorners(in: image) }
+        }
+    }
+
+    private func aspectFitRect(imageSize: CGSize, in container: CGSize) -> CGRect {
+        let scale = min(container.width / imageSize.width, container.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (container.width - w) / 2,
+                      y: (container.height - h) / 2,
+                      width: w, height: h)
+    }
+}
+
+struct OCRView: View {
+    let image: UIImage
+    let onSaveText: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                if loading {
+                    ProgressView("Đang nhận dạng văn bản...")
+                } else {
+                    TextEditor(text: $text)
+                        .padding(8)
+                        .background(Color.gray.opacity(0.12))
+                        .cornerRadius(10)
+                        .padding()
+                }
+            }
+            .navigationTitle("Trích xuất văn bản")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") { onSaveText(text); dismiss() }.disabled(loading)
+                }
+            }
+            .task {
+                do { text = try await OCRService.shared.extractText(from: image) }
+                catch { text = "Lỗi OCR: \(error.localizedDescription)" }
+                loading = false
+            }
+        }
+    }
+}
+
+struct SignatureView: View {
+    let onConfirm: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var strokes: [[CGPoint]] = []
+    @State private var current: [CGPoint] = []
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                Text("Vẽ chữ ký vào khung bên dưới").font(.subheadline).foregroundColor(.secondary)
+                Canvas { context, _ in
+                    for stroke in strokes + [current] {
+                        guard stroke.count > 1 else { continue }
+                        var path = Path()
+                        path.move(to: stroke[0])
+                        for p in stroke.dropFirst() { path.addLine(to: p) }
+                        context.stroke(path, with: .color(.black),
+                                       style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                    }
+                }
+                .frame(height: 220)
+                .background(Color.white)
+                .cornerRadius(12)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.4)))
+                .padding()
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in current.append(v.location) }
+                        .onEnded { _ in
+                            if !current.isEmpty {
+                                strokes.append(current)
+                                current = []
+                            }
+                        }
+                )
+
+                HStack {
+                    Button("Xóa") { strokes.removeAll(); current.removeAll() }
+                        .buttonStyle(.bordered)
+                    Button("Chèn chữ ký") {
+                        if let img = render() { onConfirm(img); dismiss() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(strokes.isEmpty)
+                }
+            }
+            .navigationTitle("Ký tên")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
+            }
+        }
+    }
+
+    private func render() -> UIImage? {
+        let size = CGSize(width: 400, height: 200)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            UIColor.clear.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setLineWidth(4)
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            for s in strokes {
+                guard let first = s.first else { continue }
+                cg.beginPath()
+                cg.move(to: first)
+                for p in s.dropFirst() { cg.addLine(to: p) }
+                cg.strokePath()
+            }
+        }
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+struct ScannerEditView: View {
+    @ObservedObject var document: ScanDocument
+    @State private var currentIndex = 0
+    @State private var processing = false
+    @State private var showCrop = false
+    @State private var showCompare = false
+    @State private var showOCR = false
+    @State private var showSignature = false
+    @State private var showPicker = false
+    @State private var photoItem: PhotosPickerItem?
+    @State private var exportedPDF: URL?
+    @State private var showShare = false
+
+    private var currentPage: ScanPage? {
+        guard document.pages.indices.contains(currentIndex) else { return nil }
+        return document.pages[currentIndex]
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                topBar
+
+                ZStack {
+                    Color(white: 0.94)
+                    if let page = currentPage {
+                        ZStack(alignment: .topLeading) {
+                            Image(uiImage: page.processedImage)
+                                .resizable().scaledToFit()
+                                .background(Color.white)
+                                .shadow(color: .black.opacity(0.12), radius: 8, x: 0, y: 2)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .overlay(alignment: .bottomTrailing) {
+                                    if let sig = page.signatureImage {
+                                        Image(uiImage: sig).resizable().scaledToFit()
+                                            .frame(width: 110).padding(24)
+                                    }
+                                }
+
+                            Button { deleteCurrent() } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.gray.opacity(0.75))
+                                    .clipShape(Circle())
+                            }
+                            .padding(.leading, 28)
+                            .padding(.top, 18)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "doc.viewfinder")
+                                .font(.system(size: 48)).foregroundColor(.gray)
+                            Text("Nhấn 'Nhập' để chọn ảnh tài liệu").foregroundColor(.gray)
+                        }
+                    }
+
+                    if processing {
+                        Color.black.opacity(0.35)
+                        ProgressView("Đang xử lý ảnh...")
+                            .padding().background(.ultraThinMaterial).cornerRadius(12)
+                    }
+                }
+
+                paginationBar
+                filterBar
+                bottomToolbar
+            }
+            .background(Color(white: 0.94).ignoresSafeArea())
+            .navigationBarHidden(true)
+            .preferredColorScheme(.light)
+            .photosPicker(isPresented: $showPicker, selection: $photoItem, matching: .images)
+            .onChange(of: photoItem) { _, item in
+                guard let item = item else { return }
+                Task { await importPhoto(item) }
+            }
+            .sheet(isPresented: $showCrop) {
+                if let page = currentPage {
+                    CropView(image: page.originalImage) { cropped in
+                        updatePage {
+                            $0.originalImage = cropped
+                            $0.processedImage = ImageFilterEngine.shared.apply(filter: $0.selectedFilter, to: cropped)
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showCompare) {
+                if let page = currentPage {
+                    CompareView(original: page.originalImage, processed: page.processedImage)
+                }
+            }
+            .sheet(isPresented: $showOCR) {
+                if let page = currentPage {
+                    OCRView(image: page.processedImage) { text in updatePage { $0.ocrText = text } }
+                }
+            }
+            .sheet(isPresented: $showSignature) {
+                SignatureView { sig in updatePage { $0.signatureImage = sig } }
+            }
+            .sheet(isPresented: $showShare) {
+                if let url = exportedPDF { ShareSheet(items: [url]) }
+            }
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button {} label: {
+                Image(systemName: "chevron.left").font(.system(size: 20, weight: .medium)).foregroundColor(.black)
+            }
+            TextField("Tên tài liệu", text: $document.title)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundColor(.black)
+                .multilineTextAlignment(.center)
+            Image(systemName: "pencil").foregroundColor(.black.opacity(0.8))
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color.white)
+        .overlay(Rectangle().fill(Color.black.opacity(0.06)).frame(height: 1), alignment: .bottom)
+    }
+
+    private var paginationBar: some View {
+        HStack {
+            Spacer()
+            HStack(spacing: 22) {
+                Button { if currentIndex > 0 { currentIndex -= 1 } } label: {
+                    Image(systemName: "arrowtriangle.left.fill")
+                        .foregroundColor(currentIndex > 0 ? .black : .gray.opacity(0.35))
+                }.disabled(currentIndex == 0)
+
+                Text("\(document.pages.isEmpty ? 0 : currentIndex + 1)/\(document.pages.count)")
+                    .font(.system(size: 16, weight: .medium)).foregroundColor(.black)
+
+                Button { if currentIndex < document.pages.count - 1 { currentIndex += 1 } } label: {
+                    Image(systemName: "arrowtriangle.right.fill")
+                        .foregroundColor(currentIndex < document.pages.count - 1 ? .black : .gray.opacity(0.35))
+                }.disabled(currentIndex >= document.pages.count - 1)
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            .background(Color(white: 0.92)).cornerRadius(10)
+
+            Spacer()
+
+            Button { showCompare = true } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "book")
+                    Text("So sánh").font(.system(size: 15, weight: .medium))
+                }
+                .foregroundColor(.black)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Color(white: 0.92)).cornerRadius(10)
+            }.disabled(currentPage == nil)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Color(white: 0.97))
+    }
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(ScanFilter.allCases) { filter in
+                    if let page = currentPage {
+                        FilterThumbnailView(filter: filter,
+                                            sourceImage: page.originalImage,
+                                            isSelected: page.selectedFilter == filter) {
+                            selectFilter(filter)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+        }
+        .background(Color.white)
+    }
+
+    private var bottomToolbar: some View {
+        HStack(spacing: 0) {
+            toolButton("photo.on.rectangle", "Nhập", nil) { showPicker = true }
+            toolButton("rotate.left", "Trái", nil) { rotateCurrent() }
+            toolButton("crop.rotate", "Cắt", nil) { showCrop = true }
+            let ocrCount = document.pages.filter { $0.ocrText != nil }.count
+            toolButton("text.viewfinder", "Trích xuất vă...", ocrCount > 0 ? "\(ocrCount)" : nil) { showOCR = true }
+            toolButton("signature", "Ký tên", nil) { showSignature = true }
+
+            Button { exportPDF() } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 64, height: 44)
+                    .background(Color(red: 0.22, green: 0.72, blue: 0.55))
+                    .cornerRadius(8)
+            }
+            .padding(.leading, 8)
+            .disabled(document.pages.isEmpty)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 8)
+        .background(Color(white: 0.97))
+    }
+
+    private func toolButton(_ icon: String, _ title: String, _ badge: String?, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: icon).font(.system(size: 22))
+                        .foregroundColor(.black.opacity(0.85)).frame(width: 34, height: 28)
+                    if let badge = badge {
+                        Text(badge).font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                            .frame(width: 18, height: 18).background(Color.red).clipShape(Circle())
+                            .offset(x: 6, y: -6)
+                    }
+                }
+                Text(title).font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.black.opacity(0.85)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .disabled(currentPage == nil && title != "Nhập")
+    }
+
+    private func importPhoto(_ item: PhotosPickerItem) async {
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              let img = UIImage(data: data) else { return }
+        processing = true
+        defer { processing = false }
+
+        let result = await Task.detached(priority: .userInitiated) {
+            let corners = await DocumentDetector.shared.detectCorners(in: img)
+            let cropped = DocumentDetector.shared.perspectiveCrop(image: img, corners: corners)
+            let filtered = ImageFilterEngine.shared.apply(filter: .omniFix, to: cropped)
+            return (cropped, filtered)
+        }.value
+
+        document.pages.append(ScanPage(originalImage: result.0, processedImage: result.1, selectedFilter: .omniFix))
+        currentIndex = document.pages.count - 1
+    }
+
+    private func selectFilter(_ filter: ScanFilter) {
+        guard let page = currentPage else { return }
+        processing = true
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                ImageFilterEngine.shared.apply(filter: filter, to: page.originalImage)
+            }.value
+            updatePage {
+                $0.selectedFilter = filter
+                $0.processedImage = result
+            }
+            processing = false
+        }
+    }
+
+    private func rotateCurrent() {
+        guard let page = currentPage else { return }
+        let rotated = page.originalImage.rotated(quarterTurns: 1)
+        let filtered = ImageFilterEngine.shared.apply(filter: page.selectedFilter, to: rotated)
+        updatePage {
+            $0.originalImage = rotated
+            $0.processedImage = filtered
+        }
+    }
+
+    private func deleteCurrent() {
+        guard document.pages.indices.contains(currentIndex) else { return }
+        document.pages.remove(at: currentIndex)
+        currentIndex = max(0, min(currentIndex, document.pages.count - 1))
+    }
+
+    private func updatePage(_ mutate: (inout ScanPage) -> Void) {
+        guard document.pages.indices.contains(currentIndex) else { return }
+        mutate(&document.pages[currentIndex])
+    }
+
+    private func exportPDF() {
+        do {
+            let url = try PDFExportService.shared.generatePDF(pages: document.pages, title: document.title)
+            exportedPDF = url
+            showShare = true
+        } catch {
+            print("PDF error: \(error)")
+        }
+    }
+}
+
+@main
+struct DocScanProApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ScannerEditView(document: ScanDocument())
+        }
+    }
+}
