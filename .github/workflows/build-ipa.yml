@@ -27,6 +27,9 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            SWIFT_VERSION=5.0 \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -34,6 +37,7 @@ jobs:
 
       - name: Package IPA
         run: |
+          rm -rf Payload DocScanPro.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/DocScanPro.app Payload/
           zip -r DocScanPro.ipa Payload
