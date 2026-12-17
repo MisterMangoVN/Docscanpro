@@ -1,25 +1,29 @@
-workflows:
-  ios-unsigned:
-    name: Build Unsigned IPA
-    instance_type: mac_mini_m2
-    max_build_duration: 30
-    environment:
-      xcode: 16.2
-      vars:
-        XCODE_PROJECT: "DocScanPro.xcodeproj"
-        XCODE_SCHEME: "DocScanPro"
-    scripts:
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Install XcodeGen
-        script: brew install xcodegen
+        run: brew install xcodegen
 
-      - name: Generate Xcode project
-        script: xcodegen generate
+      - name: Generate Xcode Project
+        run: xcodegen generate
 
-      - name: Build iOS app (unsigned)
-        script: |
+      - name: Build iOS App (No Codesign)
+        run: |
           xcodebuild \
-            -project "$XCODE_PROJECT" \
-            -scheme "$XCODE_SCHEME" \
+            -project DocScanPro.xcodeproj \
+            -scheme DocScanPro \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -32,11 +36,14 @@ workflows:
             build
 
       - name: Package IPA
-        script: |
+        run: |
           rm -rf Payload DocScanPro.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/DocScanPro.app Payload/
           zip -r DocScanPro.ipa Payload
 
-    artifacts:
-      - DocScanPro.ipa
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocScanPro-unsigned-ipa
+          path: DocScanPro.ipa
