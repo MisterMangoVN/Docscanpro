@@ -1,11 +1,25 @@
 import SwiftUI
-import UIKit
-import Vision
+@preconcurrency import UIKit
+@preconcurrency import Vision
 import CoreImage
 import CoreText
 import PhotosUI
 import UniformTypeIdentifiers
 import PDFKit
+
+// MARK: - iOS 16+ Compatible onChange
+extension View {
+    @ViewBuilder
+    func onChangeCompat<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            self.onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            self.onChange(of: value, perform: action)
+        }
+    }
+}
 
 // MARK: - Models
 enum ScanFilter: String, CaseIterable, Identifiable {
@@ -75,7 +89,7 @@ final class ScanDocument: ObservableObject {
 }
 
 // MARK: - Image Filter Engine
-final class ImageFilterEngine {
+final class ImageFilterEngine: @unchecked Sendable {
     static let shared = ImageFilterEngine()
     private let ciContext = CIContext()
 
@@ -253,7 +267,7 @@ extension UIImage {
 }
 
 // MARK: - PDF Import & Range Parser
-final class PDFImportService {
+final class PDFImportService: @unchecked Sendable {
     static let shared = PDFImportService()
 
     func importPDF(url: URL) -> [ScanPage] {
@@ -304,7 +318,7 @@ final class PDFImportService {
 }
 
 // MARK: - Document Detector
-final class DocumentDetector {
+final class DocumentDetector: @unchecked Sendable {
     static let shared = DocumentDetector()
     private let ciContext = CIContext()
 
@@ -320,22 +334,27 @@ final class DocumentDetector {
     func detectCorners(in image: UIImage) async -> [CGPoint] {
         let normalized = image.fixedOrientation()
         guard let cg = normalized.cgImage else { return defaultCorners() }
+        let fallback = defaultCorners()
 
         return await withCheckedContinuation { cont in
-            let request = VNDetectDocumentSegmentationRequest { request, _ in
-                if let obs = request.results?.first as? VNRectangleObservation {
-                    let tl = CGPoint(x: obs.topLeft.x, y: 1 - obs.topLeft.y)
-                    let tr = CGPoint(x: obs.topRight.x, y: 1 - obs.topRight.y)
-                    let br = CGPoint(x: obs.bottomRight.x, y: 1 - obs.bottomRight.y)
-                    let bl = CGPoint(x: obs.bottomLeft.x, y: 1 - obs.bottomLeft.y)
-                    cont.resume(returning: [tl, tr, br, bl])
-                } else {
-                    cont.resume(returning: self.defaultCorners())
-                }
-            }
-            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
-                try? handler.perform([request])
+                let request = VNDetectDocumentSegmentationRequest { request, _ in
+                    if let obs = request.results?.first as? VNRectangleObservation {
+                        let tl = CGPoint(x: obs.topLeft.x, y: 1 - obs.topLeft.y)
+                        let tr = CGPoint(x: obs.topRight.x, y: 1 - obs.topRight.y)
+                        let br = CGPoint(x: obs.bottomRight.x, y: 1 - obs.bottomRight.y)
+                        let bl = CGPoint(x: obs.bottomLeft.x, y: 1 - obs.bottomLeft.y)
+                        cont.resume(returning: [tl, tr, br, bl])
+                    } else {
+                        cont.resume(returning: fallback)
+                    }
+                }
+                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    cont.resume(returning: fallback)
+                }
             }
         }
     }
@@ -365,7 +384,7 @@ final class DocumentDetector {
 }
 
 // MARK: - OCR
-final class OCRService {
+final class OCRService: @unchecked Sendable {
     static let shared = OCRService()
 
     func extractText(from image: UIImage) async throws -> String {
@@ -373,35 +392,38 @@ final class OCRService {
         guard let cg = normalized.cgImage else { return "" }
 
         return try await withCheckedThrowingContinuation { cont in
-            let req = VNRecognizeTextRequest { req, err in
-                if let err = err {
-                    cont.resume(throwing: err)
-                    return
-                }
-                let obs = req.results as? [VNRecognizedTextObservation] ?? []
-                let sorted = obs.sorted { a, b in
-                    if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 {
-                        return a.boundingBox.midY > b.boundingBox.midY
-                    }
-                    return a.boundingBox.minX < b.boundingBox.minX
-                }
-                let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
-                cont.resume(returning: lines.joined(separator: "\n"))
-            }
-            req.recognitionLevel = .accurate
-            req.recognitionLanguages = ["vi-VN", "en-US"]
-            req.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
-                do { try handler.perform([req]) }
-                catch { cont.resume(throwing: error) }
+                let req = VNRecognizeTextRequest { req, err in
+                    if let err = err {
+                        cont.resume(throwing: err)
+                        return
+                    }
+                    let obs = req.results as? [VNRecognizedTextObservation] ?? []
+                    let sorted = obs.sorted { a, b in
+                        if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 {
+                            return a.boundingBox.midY > b.boundingBox.midY
+                        }
+                        return a.boundingBox.minX < b.boundingBox.minX
+                    }
+                    let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
+                    cont.resume(returning: lines.joined(separator: "\n"))
+                }
+                req.recognitionLevel = .accurate
+                req.recognitionLanguages = ["vi-VN", "en-US"]
+                req.usesLanguageCorrection = true
+                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+                do {
+                    try handler.perform([req])
+                } catch {
+                    cont.resume(throwing: error)
+                }
             }
         }
     }
 }
 
 // MARK: - PDF Export
-final class PDFExportService {
+final class PDFExportService: @unchecked Sendable {
     static let shared = PDFExportService()
 
     func generatePDF(pages: [ScanPage], title: String) throws -> URL {
@@ -507,8 +529,9 @@ struct FilterThumbnailView: View {
         }
         .buttonStyle(.plain)
         .task(id: "\(filter.rawValue)-\(sourceImage.hashValue)") {
+            let img = sourceImage
             let result = await Task.detached(priority: .userInitiated) {
-                ImageFilterEngine.shared.apply(filter: filter, to: sourceImage)
+                ImageFilterEngine.shared.apply(filter: filter, to: img)
             }.value
             self.thumb = result
         }
@@ -974,7 +997,7 @@ struct ScannerEditView: View {
                 Button("Hủy", role: .cancel) {}
             }
             .photosPicker(isPresented: $showPicker, selection: $photoItem, matching: .images)
-            .onChange(of: photoItem) { _, item in
+            .onChangeCompat(of: photoItem) { item in
                 guard let item = item else { return }
                 Task { await importPhoto(item) }
             }
@@ -1183,9 +1206,10 @@ struct ScannerEditView: View {
     private func selectFilter(_ filter: ScanFilter) {
         guard let page = currentPage else { return }
         processing = true
+        let img = page.originalImage
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                ImageFilterEngine.shared.apply(filter: filter, to: page.originalImage)
+                ImageFilterEngine.shared.apply(filter: filter, to: img)
             }.value
             updatePage {
                 $0.selectedFilter = filter
