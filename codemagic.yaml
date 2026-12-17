@@ -4,15 +4,17 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
-      xcode: latest
+      xcode: 16.2
       vars:
         XCODE_PROJECT: "DocScanPro.xcodeproj"
         XCODE_SCHEME: "DocScanPro"
     scripts:
       - name: Install XcodeGen
         script: brew install xcodegen
+
       - name: Generate Xcode project
         script: xcodegen generate
+
       - name: Build iOS app (unsigned)
         script: |
           xcodebuild \
@@ -21,14 +23,20 @@ workflows:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            SWIFT_VERSION=5.0 \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
+
       - name: Package IPA
         script: |
+          rm -rf Payload DocScanPro.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/DocScanPro.app Payload/
           zip -r DocScanPro.ipa Payload
+
     artifacts:
       - DocScanPro.ipa
