@@ -7,7 +7,7 @@ import PhotosUI
 import UniformTypeIdentifiers
 import PDFKit
 
-// MARK: - iOS 16+ Compatible onChange
+// MARK: - Compatibility Helpers
 extension View {
     @ViewBuilder
     func onChangeCompat<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
@@ -18,6 +18,44 @@ extension View {
         } else {
             self.onChange(of: value, perform: action)
         }
+    }
+}
+
+extension String {
+    func safeFileName() -> String {
+        let invalid = CharacterSet(charactersIn: "/\\?%*|\"<>:\n\r")
+        let cleaned = components(separatedBy: invalid).joined(separator: "-")
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "DocScanPro" : trimmed
+    }
+}
+
+final class ContinuationBox<T> {
+    private var continuation: CheckedContinuation<T, Never>?
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+    func resume(returning value: T) {
+        guard let c = continuation else { return }
+        continuation = nil
+        c.resume(returning: value)
+    }
+}
+
+final class ThrowingContinuationBox<T> {
+    private var continuation: CheckedContinuation<T, Error>?
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+    func resume(returning value: T) {
+        guard let c = continuation else { return }
+        continuation = nil
+        c.resume(returning: value)
+    }
+    func resume(throwing error: Error) {
+        guard let c = continuation else { return }
+        continuation = nil
+        c.resume(throwing: error)
     }
 }
 
@@ -67,6 +105,7 @@ enum ScanFilter: String, CaseIterable, Identifiable {
 
 struct ScanPage: Identifiable {
     let id = UUID()
+    var rawImage: UIImage? = nil
     var originalImage: UIImage
     var processedImage: UIImage
     var selectedFilter: ScanFilter = .omniFix
@@ -152,7 +191,7 @@ final class ImageFilterEngine: @unchecked Sendable {
 
     private func noShadow(_ image: CIImage, _ extent: CGRect) -> CIImage {
         let targetW: CGFloat = 80
-        let scale = targetW / extent.width
+        let scale = targetW / max(extent.width, 1)
         let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let blurred = small.clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6.0])
@@ -173,10 +212,7 @@ final class ImageFilterEngine: @unchecked Sendable {
             kCIInputIntensityKey: 1.1
         ]).cropped(to: extent)
 
-        let inset = min(extent.width, extent.height) * 0.018
-        let inner = extent.insetBy(dx: inset, dy: inset)
-        let cropped = img.cropped(to: inner)
-        return cropped.transformed(by: CGAffineTransform(translationX: -inner.minX, y: -inner.minY))
+        return img.cropped(to: extent)
     }
 
     private func removeHandwriting(_ image: CIImage, _ extent: CGRect) -> CIImage {
@@ -284,7 +320,7 @@ final class PDFImportService: @unchecked Sendable {
             let scale = targetW / max(bounds.width, 1)
             let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
             let thumb = page.thumbnail(of: size, for: .mediaBox)
-            pages.append(ScanPage(originalImage: thumb, processedImage: thumb, selectedFilter: .original))
+            pages.append(ScanPage(rawImage: thumb, originalImage: thumb, processedImage: thumb, selectedFilter: .original))
         }
         return pages
     }
@@ -296,7 +332,10 @@ final class PDFImportService: @unchecked Sendable {
             return Array(0..<total)
         }
         var result = Set<Int>()
-        let parts = trimmed.split(separator: ",")
+        let normalized = trimmed
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: " ", with: ",")
+        let parts = normalized.split(separator: ",")
         for part in parts {
             let p = part.trimmingCharacters(in: .whitespaces)
             if p.contains("-") {
@@ -324,11 +363,33 @@ final class DocumentDetector: @unchecked Sendable {
 
     func defaultCorners() -> [CGPoint] {
         [
-            CGPoint(x: 0.04, y: 0.04),
-            CGPoint(x: 0.96, y: 0.04),
-            CGPoint(x: 0.96, y: 0.96),
-            CGPoint(x: 0.04, y: 0.96)
+            CGPoint(x: 0.01, y: 0.01),
+            CGPoint(x: 0.99, y: 0.01),
+            CGPoint(x: 0.99, y: 0.99),
+            CGPoint(x: 0.01, y: 0.99)
         ]
+    }
+
+    private func quadArea(_ pts: [CGPoint]) -> CGFloat {
+        guard pts.count == 4 else { return 0 }
+        var area: CGFloat = 0
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            area += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+        }
+        return abs(area) * 0.5
+    }
+
+    private func expand(_ pts: [CGPoint], factor: CGFloat = 1.025) -> [CGPoint] {
+        guard pts.count == 4 else { return pts }
+        let cx = pts.map(\.x).reduce(0, +) / 4
+        let cy = pts.map(\.y).reduce(0, +) / 4
+        return pts.map { p in
+            let x = cx + (p.x - cx) * factor
+            let y = cy + (p.y - cy) * factor
+            return CGPoint(x: min(max(x, 0.0), 1.0),
+                           y: min(max(y, 0.0), 1.0))
+        }
     }
 
     func detectCorners(in image: UIImage) async -> [CGPoint] {
@@ -336,24 +397,29 @@ final class DocumentDetector: @unchecked Sendable {
         guard let cg = normalized.cgImage else { return defaultCorners() }
         let fallback = defaultCorners()
 
-        return await withCheckedContinuation { cont in
+        return await withCheckedContinuation { rawCont in
+            let box = ContinuationBox(rawCont)
             DispatchQueue.global(qos: .userInitiated).async {
                 let request = VNDetectDocumentSegmentationRequest { request, _ in
                     if let obs = request.results?.first as? VNRectangleObservation {
-                        let tl = CGPoint(x: obs.topLeft.x, y: 1 - obs.topLeft.y)
-                        let tr = CGPoint(x: obs.topRight.x, y: 1 - obs.topRight.y)
-                        let br = CGPoint(x: obs.bottomRight.x, y: 1 - obs.bottomRight.y)
-                        let bl = CGPoint(x: obs.bottomLeft.x, y: 1 - obs.bottomLeft.y)
-                        cont.resume(returning: [tl, tr, br, bl])
-                    } else {
-                        cont.resume(returning: fallback)
+                        let pts = [
+                            CGPoint(x: obs.topLeft.x, y: 1 - obs.topLeft.y),
+                            CGPoint(x: obs.topRight.x, y: 1 - obs.topRight.y),
+                            CGPoint(x: obs.bottomRight.x, y: 1 - obs.bottomRight.y),
+                            CGPoint(x: obs.bottomLeft.x, y: 1 - obs.bottomLeft.y)
+                        ]
+                        if self.quadArea(pts) > 0.35 {
+                            box.resume(returning: self.expand(pts, factor: 1.025))
+                            return
+                        }
                     }
+                    box.resume(returning: fallback)
                 }
                 let handler = VNImageRequestHandler(cgImage: cg, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
-                    cont.resume(returning: fallback)
+                    box.resume(returning: fallback)
                 }
             }
         }
@@ -366,17 +432,32 @@ final class DocumentDetector: @unchecked Sendable {
         }
         let w = ci.extent.width
         let h = ci.extent.height
+
         func vec(_ p: CGPoint) -> CIVector {
             CIVector(x: p.x * w, y: h - p.y * h)
         }
+        func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            hypot((a.x - b.x) * w, (a.y - b.y) * h)
+        }
+
+        let outW = max((dist(corners[0], corners[1]) + dist(corners[3], corners[2])) / 2, 1)
+        let outH = max((dist(corners[0], corners[3]) + dist(corners[1], corners[2])) / 2, 1)
+
         let f = CIFilter(name: "CIPerspectiveCorrection")!
         f.setValue(ci, forKey: kCIInputImageKey)
         f.setValue(vec(corners[0]), forKey: "inputTopLeft")
         f.setValue(vec(corners[1]), forKey: "inputTopRight")
         f.setValue(vec(corners[2]), forKey: "inputBottomRight")
         f.setValue(vec(corners[3]), forKey: "inputBottomLeft")
-        guard let out = f.outputImage,
-              let cg = ciContext.createCGImage(out, from: out.extent) else {
+        guard var out = f.outputImage else { return normalized }
+
+        let sx = outW / max(out.extent.width, 1)
+        let sy = outH / max(out.extent.height, 1)
+        out = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+                 .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+
+        let targetRect = CGRect(x: 0, y: 0, width: outW, height: outH)
+        guard let cg = ciContext.createCGImage(out, from: targetRect) else {
             return normalized
         }
         return UIImage(cgImage: cg, scale: normalized.scale, orientation: .up)
@@ -391,11 +472,12 @@ final class OCRService: @unchecked Sendable {
         let normalized = image.fixedOrientation()
         guard let cg = normalized.cgImage else { return "" }
 
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withCheckedThrowingContinuation { rawCont in
+            let box = ThrowingContinuationBox(rawCont)
             DispatchQueue.global(qos: .userInitiated).async {
                 let req = VNRecognizeTextRequest { req, err in
                     if let err = err {
-                        cont.resume(throwing: err)
+                        box.resume(throwing: err)
                         return
                     }
                     let obs = req.results as? [VNRecognizedTextObservation] ?? []
@@ -406,7 +488,7 @@ final class OCRService: @unchecked Sendable {
                         return a.boundingBox.minX < b.boundingBox.minX
                     }
                     let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
-                    cont.resume(returning: lines.joined(separator: "\n"))
+                    box.resume(returning: lines.joined(separator: "\n"))
                 }
                 req.recognitionLevel = .accurate
                 req.recognitionLanguages = ["vi-VN", "en-US"]
@@ -415,14 +497,14 @@ final class OCRService: @unchecked Sendable {
                 do {
                     try handler.perform([req])
                 } catch {
-                    cont.resume(throwing: error)
+                    box.resume(throwing: error)
                 }
             }
         }
     }
 }
 
-// MARK: - PDF Export
+// MARK: - PDF & Image Export
 final class PDFExportService: @unchecked Sendable {
     static let shared = PDFExportService()
 
@@ -474,11 +556,27 @@ final class PDFExportService: @unchecked Sendable {
             }
         }
 
-        let safe = title.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
+        let safe = title.safeFileName()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).pdf")
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    func exportImages(pages: [ScanPage], title: String) throws -> [URL] {
+        let safe = title.safeFileName()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(safe)_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var urls: [URL] = []
+        for (idx, page) in pages.enumerated() {
+            if let data = page.processedImage.jpegData(compressionQuality: 0.92) {
+                let url = dir.appendingPathComponent("\(safe)_trang_\(idx + 1).jpg")
+                try data.write(to: url, options: .atomic)
+                urls.append(url)
+            }
+        }
+        return urls
     }
 }
 
@@ -784,6 +882,7 @@ struct SignatureView: View {
 struct PageManagerView: View {
     @ObservedObject var document: ScanDocument
     let onSelectIndex: (Int) -> Void
+    let onImportPDFs: () -> Void
     let onShareFiles: ([URL]) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -793,7 +892,18 @@ struct PageManagerView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Tách / Ngắt trang PDF") {
+                Section("Nhập & Gộp tài liệu") {
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            onImportPDFs()
+                        }
+                    } label: {
+                        Label("Nhập nhiều file PDF để gộp", systemImage: "square.and.arrow.down.on.square")
+                    }
+                }
+
+                Section("Gộp / Tách / Xuất PDF theo khoảng trang") {
                     TextField("Nhập khoảng trang, ví dụ: 1-3, 5, 8", text: $rangeText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -801,14 +911,35 @@ struct PageManagerView: View {
                     Button {
                         extractRangeToSinglePDF()
                     } label: {
-                        Label("Xuất các trang đã chọn thành 1 PDF", systemImage: "doc.on.doc")
+                        Label("Gộp các trang đã chọn thành 1 PDF", systemImage: "doc.on.doc")
+                    }
+                    .disabled(document.pages.isEmpty)
+
+                    Button {
+                        splitRangeIntoFiles()
+                    } label: {
+                        Label("Tách các trang đã chọn thành PDF riêng", systemImage: "square.split.2x1")
                     }
                     .disabled(document.pages.isEmpty)
 
                     Button {
                         splitAllPagesIntoFiles()
                     } label: {
-                        Label("Tách mỗi trang thành 1 file PDF riêng", systemImage: "square.split.2x1")
+                        Label("Tách mỗi trang thành 1 PDF riêng", systemImage: "square.split.2x1")
+                    }
+                    .disabled(document.pages.isEmpty)
+
+                    Button {
+                        exportAllAsSinglePDF()
+                    } label: {
+                        Label("Xuất toàn bộ thành 1 PDF", systemImage: "doc.richtext")
+                    }
+                    .disabled(document.pages.isEmpty)
+
+                    Button {
+                        exportAllAsImages()
+                    } label: {
+                        Label("Xuất ảnh JPG các trang", systemImage: "photo.on.rectangle")
                     }
                     .disabled(document.pages.isEmpty)
 
@@ -854,7 +985,7 @@ struct PageManagerView: View {
                     }
                 }
             }
-            .navigationTitle("Gộp / Tách trang")
+            .navigationTitle("Gộp / Tách / Xuất")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -864,6 +995,16 @@ struct PageManagerView: View {
                     EditButton()
                 }
             }
+        }
+    }
+
+    private func exportAllAsSinglePDF() {
+        do {
+            let url = try PDFExportService.shared.generatePDF(pages: document.pages, title: document.title)
+            statusMessage = "Đã xuất toàn bộ (\(document.pages.count)) trang thành PDF."
+            onShareFiles([url])
+        } catch {
+            statusMessage = "Lỗi xuất PDF: \(error.localizedDescription)"
         }
     }
 
@@ -879,10 +1020,33 @@ struct PageManagerView: View {
                 pages: selected,
                 title: "\(document.title)_trang_chon"
             )
-            statusMessage = "Đã xuất \(selected.count) trang."
+            statusMessage = "Đã gộp \(selected.count) trang thành PDF."
             onShareFiles([url])
         } catch {
             statusMessage = "Lỗi xuất PDF: \(error.localizedDescription)"
+        }
+    }
+
+    private func splitRangeIntoFiles() {
+        let indices = PDFImportService.shared.parseRange(rangeText, total: document.pages.count)
+        guard !indices.isEmpty else {
+            statusMessage = "Không tìm thấy trang hợp lệ."
+            return
+        }
+        var urls: [URL] = []
+        for idx in indices {
+            let page = document.pages[idx]
+            do {
+                let url = try PDFExportService.shared.generatePDF(
+                    pages: [page],
+                    title: "\(document.title)_trang_\(idx + 1)"
+                )
+                urls.append(url)
+            } catch {}
+        }
+        statusMessage = "Đã tách \(urls.count) trang thành file PDF riêng."
+        if !urls.isEmpty {
+            onShareFiles(urls)
         }
     }
 
@@ -903,13 +1067,37 @@ struct PageManagerView: View {
             onShareFiles(urls)
         }
     }
+
+    private func exportAllAsImages() {
+        do {
+            let urls = try PDFExportService.shared.exportImages(pages: document.pages, title: document.title)
+            statusMessage = "Đã xuất \(urls.count) ảnh JPG."
+            if !urls.isEmpty {
+                onShareFiles(urls)
+            }
+        } catch {
+            statusMessage = "Lỗi xuất ảnh: \(error.localizedDescription)"
+        }
+    }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = vc.popoverPresentationController {
+            let windows = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+            let keyWindow = windows.first { $0.isKeyWindow } ?? windows.first
+            popover.sourceView = keyWindow ?? UIView()
+            popover.sourceRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        return vc
     }
+
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
@@ -925,7 +1113,7 @@ struct ScannerEditView: View {
     @State private var showPDFPicker = false
     @State private var showImportMenu = false
     @State private var showPageManager = false
-    @State private var photoItem: PhotosPickerItem?
+    @State private var photoItems: [PhotosPickerItem] = []
     @State private var shareItems: [Any] = []
     @State private var showShare = false
 
@@ -971,7 +1159,7 @@ struct ScannerEditView: View {
                         VStack(spacing: 12) {
                             Image(systemName: "doc.viewfinder")
                                 .font(.system(size: 48)).foregroundColor(.gray)
-                            Text("Nhấn 'Nhập' để chọn ảnh hoặc file PDF")
+                            Text("Nhấn 'Nhập' để chọn nhiều ảnh hoặc file PDF")
                                 .foregroundColor(.gray)
                         }
                     }
@@ -991,15 +1179,20 @@ struct ScannerEditView: View {
             .navigationBarHidden(true)
             .preferredColorScheme(.light)
             .confirmationDialog("Nhập tài liệu", isPresented: $showImportMenu, titleVisibility: .visible) {
-                Button("Chọn ảnh từ Thư viện") { showPicker = true }
-                Button("Nhập file PDF (Tệp)") { showPDFPicker = true }
-                Button("Gộp / Tách / Sắp xếp trang") { showPageManager = true }
+                Button("Chọn nhiều ảnh từ Thư viện") { showPicker = true }
+                Button("Nhập nhiều file PDF (Tệp)") { showPDFPicker = true }
+                Button("Gộp / Tách / Sắp xếp / Xuất") { showPageManager = true }
                 Button("Hủy", role: .cancel) {}
             }
-            .photosPicker(isPresented: $showPicker, selection: $photoItem, matching: .images)
-            .onChangeCompat(of: photoItem) { item in
-                guard let item = item else { return }
-                Task { await importPhoto(item) }
+            .photosPicker(
+                isPresented: $showPicker,
+                selection: $photoItems,
+                maxSelectionCount: 50,
+                matching: .images
+            )
+            .onChangeCompat(of: photoItems) { items in
+                guard !items.isEmpty else { return }
+                Task { await importPhotos(items) }
             }
             .fileImporter(
                 isPresented: $showPDFPicker,
@@ -1015,7 +1208,7 @@ struct ScannerEditView: View {
             }
             .sheet(isPresented: $showCrop) {
                 if let page = currentPage {
-                    CropView(image: page.originalImage) { cropped in
+                    CropView(image: page.rawImage ?? page.originalImage) { cropped in
                         updatePage {
                             $0.originalImage = cropped
                             $0.processedImage = ImageFilterEngine.shared.apply(filter: $0.selectedFilter, to: cropped)
@@ -1037,12 +1230,22 @@ struct ScannerEditView: View {
                 SignatureView { sig in updatePage { $0.signatureImage = sig } }
             }
             .sheet(isPresented: $showPageManager) {
-                PageManagerView(document: document, onSelectIndex: { idx in
-                    currentIndex = idx
-                }, onShareFiles: { urls in
-                    shareItems = urls
-                    showShare = true
-                })
+                PageManagerView(
+                    document: document,
+                    onSelectIndex: { idx in
+                        currentIndex = idx
+                    },
+                    onImportPDFs: {
+                        showPDFPicker = true
+                    },
+                    onShareFiles: { urls in
+                        showPageManager = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            shareItems = urls
+                            showShare = true
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $showShare) {
                 ShareSheet(items: shareItems)
@@ -1169,24 +1372,44 @@ struct ScannerEditView: View {
         .disabled(currentPage == nil && title != "Nhập")
     }
 
-    private func importPhoto(_ item: PhotosPickerItem) async {
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let img = UIImage(data: data) else { return }
+    private func importPhotos(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
         processing = true
-        defer { processing = false }
+        defer {
+            processing = false
+            photoItems = []
+        }
 
-        let result = await Task.detached(priority: .userInitiated) {
-            let corners = await DocumentDetector.shared.detectCorners(in: img)
-            let cropped = DocumentDetector.shared.perspectiveCrop(image: img, corners: corners)
-            let filtered = ImageFilterEngine.shared.apply(filter: .omniFix, to: cropped)
-            return (cropped, filtered)
-        }.value
+        var newPages: [ScanPage] = []
+        for item in items {
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let raw = UIImage(data: data) else { continue }
+            let full = raw.fixedOrientation()
+            let result = await Task.detached(priority: .userInitiated) {
+                let corners = await DocumentDetector.shared.detectCorners(in: full)
+                let cropped = DocumentDetector.shared.perspectiveCrop(image: full, corners: corners)
+                let filtered = ImageFilterEngine.shared.apply(filter: .omniFix, to: cropped)
+                return (cropped, filtered)
+            }.value
 
-        document.pages.append(ScanPage(originalImage: result.0, processedImage: result.1, selectedFilter: .omniFix))
-        currentIndex = document.pages.count - 1
+            newPages.append(ScanPage(
+                rawImage: full,
+                originalImage: result.0,
+                processedImage: result.1,
+                selectedFilter: .omniFix
+            ))
+        }
+
+        await MainActor.run {
+            document.pages.append(contentsOf: newPages)
+            if !newPages.isEmpty {
+                currentIndex = document.pages.count - 1
+            }
+        }
     }
 
     private func importPDFs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
         processing = true
         DispatchQueue.global(qos: .userInitiated).async {
             var newPages: [ScanPage] = []
